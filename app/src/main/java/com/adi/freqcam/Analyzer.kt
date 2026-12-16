@@ -5,6 +5,7 @@ import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.ln
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -14,23 +15,22 @@ class Result(
     val conf: Float,
     val msg: String,
     val periodRows: Double,   // only for mode 1 (used by calibration)
-    val meanLuma: Float,
     val fps: Double,
+    val roiRows: Int,
     val trace: FloatArray?,
     val spectrum: FloatArray?,
     val peakIndex: Int
 )
 
-internal class SpecFrame(val t: Long, val p: DoubleArray, val g: FloatArray)
+internal class SpecFrame(val t: Long, val p: DoubleArray, val g: FloatArray, val r0: Int)
 
 class Analyzer {
 
     companion object {
         const val NFFT = 4096
-        const val GX = 8
-        const val GY = 8
         const val CAP = 600
         const val GROUP = 16
+        const val MIN_ROWS = 16
         const val WINDOW_NS = 1_000_000_000L
         const val BLINK_WINDOW_S = 4.0
         const val C_LO = 8.0
@@ -40,15 +40,19 @@ class Analyzer {
 
     private val frames = ArrayList<SpecFrame>()
     private val tBuf = DoubleArray(CAP)
-    private val cellBuf = Array(GX * GY) { FloatArray(CAP) }
+    private val vBuf = FloatArray(CAP)
     private var head = 0
     private var count = 0
     private var rowTimeNs = 20000.0
-    private var lastProfile = FloatArray(0)
-    private var lastMean = 0f
+    private var lastTrace = FloatArray(0)
+    private var lastN = 0
+    private var lastH = 0
+    private var lastLevel = 0f
 
     private val re = DoubleArray(NFFT)
     private val im = DoubleArray(NFFT)
+    private val tmpD = DoubleArray(NFFT)
+    private val basis = Array(4) { DoubleArray(NFFT) }
     private val cosT = DoubleArray(NFFT / 2) { cos(2.0 * PI * it / NFFT) }
     private val sinT = DoubleArray(NFFT / 2) { -sin(2.0 * PI * it / NFFT) }
 
@@ -62,7 +66,8 @@ class Analyzer {
         frames.clear()
         head = 0
         count = 0
-        lastProfile = FloatArray(0)
+        lastTrace = FloatArray(0)
+        lastN = 0
     }
 
     private fun fft() {
@@ -106,36 +111,61 @@ class Analyzer {
         }
     }
 
-    @Synchronized
-    fun addFrame(tNs: Long, rows: FloatArray, n: Int, cells: FloatArray, mean: Float) {
-        lastMean = mean
+    // removes a polynomial trend of the given order (1 = line, 3 = cubic) from y[0 until n]
+    private fun detrend(y: FloatArray, n: Int, order: Int, out: DoubleArray) {
+        val m = order + 1
+        for (k in 0 until m) {
+            val b = basis[k]
+            for (i in 0 until n) {
+                val x = if (n > 1) 2.0 * i / (n - 1) - 1.0 else 0.0
+                b[i] = x.pow(k)
+            }
+            for (j in 0 until k) {
+                val bj = basis[j]
+                var dot = 0.0
+                for (i in 0 until n) dot += b[i] * bj[i]
+                for (i in 0 until n) b[i] -= dot * bj[i]
+            }
+            var nrm = 0.0
+            for (i in 0 until n) nrm += b[i] * b[i]
+            nrm = sqrt(nrm)
+            if (nrm < 1e-12) nrm = 1.0
+            for (i in 0 until n) b[i] /= nrm
+        }
+        for (i in 0 until n) out[i] = y[i].toDouble()
+        for (k in 0 until m) {
+            val b = basis[k]
+            var dot = 0.0
+            for (i in 0 until n) dot += out[i] * b[i]
+            for (i in 0 until n) out[i] -= dot * b[i]
+        }
+    }
 
-        // temporal buffers (for blink counting)
+    private fun prune(tNs: Long) {
+        while (frames.isNotEmpty() && tNs - frames[0].t > WINDOW_NS) frames.removeAt(0)
+    }
+
+    /**
+     * rows[0 until n] = brightness of each sensor row inside the tracking box,
+     * r0 = sensor row where the box starts, frameH = total sensor rows,
+     * level = brightest value inside the box (used for blink counting).
+     */
+    @Synchronized
+    fun addFrame(tNs: Long, rows: FloatArray, n: Int, r0: Int, frameH: Int, level: Float) {
         tBuf[head] = tNs / 1e9
-        for (c in 0 until GX * GY) cellBuf[c][head] = cells[c]
+        vBuf[head] = level
         head = (head + 1) % CAP
         if (count < CAP) count++
+        lastH = frameH
+        lastLevel = level
+        lastN = n
+        prune(tNs)
+        if (n < MIN_ROWS || n > NFFT) return
 
-        if (n < 64 || n > NFFT) return
-        if (lastProfile.size != n) lastProfile = FloatArray(n)
-        System.arraycopy(rows, 0, lastProfile, 0, n)
-
-        // linear detrend
-        var sx = 0.0
-        var sy = 0.0
-        var sxx = 0.0
-        var sxy = 0.0
-        for (i in 0 until n) {
-            val y = rows[i].toDouble()
-            sx += i
-            sy += y
-            sxx += i.toDouble() * i
-            sxy += i * y
-        }
-        val nn = n.toDouble()
-        val den = nn * sxx - sx * sx
-        val slope = if (den != 0.0) (nn * sxy - sx * sy) / den else 0.0
-        val icpt = (sy - slope * sx) / nn
+        val order = if (n >= 0.6 * frameH) 1 else 3
+        detrend(rows, n, order, tmpD)
+        if (lastTrace.size != n) lastTrace = FloatArray(n)
+        for (i in 0 until n) lastTrace[i] = tmpD[i].toFloat()
 
         java.util.Arrays.fill(re, 0.0)
         java.util.Arrays.fill(im, 0.0)
@@ -147,24 +177,27 @@ class Analyzer {
             } else if (i >= n - taper) {
                 w = 0.5 - 0.5 * cos(PI * (n - 1 - i) / taper)
             }
-            re[i] = (rows[i] - (icpt + slope * i)) * w
+            re[i] = tmpD[i] * w
         }
         fft()
         val half = NFFT / 2
         val p = DoubleArray(half)
         for (k in 0 until half) p[k] = re[k] * re[k] + im[k] * im[k]
 
-        // row groups for the timestamp (coherent) method
-        val groups = n / GROUP
-        val g = FloatArray(groups)
-        for (j in 0 until groups) {
-            var s = 0f
-            for (r in j * GROUP until (j + 1) * GROUP) s += rows[r]
-            g[j] = s / GROUP
+        // row groups for the timestamp method (only when the box fills most of the frame)
+        val g: FloatArray
+        if (n >= 0.6 * frameH) {
+            val groups = n / GROUP
+            g = FloatArray(groups)
+            for (j in 0 until groups) {
+                var s = 0f
+                for (r in j * GROUP until (j + 1) * GROUP) s += rows[r]
+                g[j] = s / GROUP
+            }
+        } else {
+            g = FloatArray(0)
         }
-
-        frames.add(SpecFrame(tNs, p, g))
-        while (frames.isNotEmpty() && tNs - frames[0].t > WINDOW_NS) frames.removeAt(0)
+        frames.add(SpecFrame(tNs, p, g, r0))
     }
 
     private fun estimateFps(): Double {
@@ -192,76 +225,95 @@ class Analyzer {
     fun evaluate(): Result {
         val rt = rowTimeNs * 1e-9
         val fps = estimateFps()
-        val n = lastProfile.size
-        val trace: FloatArray? = if (n > 0) lastProfile.copyOf() else null
+        val n = lastN
+        val full = n >= 0.6 * lastH
+        val trace: FloatArray? = if (n >= MIN_ROWS && lastTrace.size == n) lastTrace.copyOf() else null
 
         var fStrong: Result? = null
         var fWeak: Result? = null
 
-        // ---- Method 1: row-scan (FFT inside each frame, averaged over 1 s) ----
-        if (frames.size >= 4 && n >= 64) {
+        // ---- Method 1: row-scan (FFT across the sensor rows inside the box) ----
+        if (frames.size >= 4 && n >= MIN_ROWS) {
             val half = NFFT / 2
             val sum = DoubleArray(half)
             for (fr in frames) {
                 val p = fr.p
                 for (k in 0 until half) sum[k] += p[k]
             }
-            val kMin = ceil(0.9 * NFFT / n).toInt().coerceAtLeast(3)
+            val cycMin = if (full) 0.9 else 2.0
+            val kMin = ceil(cycMin * NFFT / n).toInt().coerceAtLeast(3)
             val kMax = (NFFT * 0.4).toInt()
-            val seg = DoubleArray(kMax - kMin + 1) { sum[kMin + it] }
-            java.util.Arrays.sort(seg)
-            val med = seg[seg.size / 2] + 1e-9
-            var pk = kMin
-            var pmax = 0.0
-            for (k in kMin..kMax) {
-                if (sum[k] > pmax) {
-                    pmax = sum[k]
-                    pk = k
+            if (kMax - kMin > 12) {
+                val seg = DoubleArray(kMax - kMin + 1) { sum[kMin + it] }
+                java.util.Arrays.sort(seg)
+                val med = seg[seg.size / 2] + 1e-9
+                var pk = kMin
+                var pmax = 0.0
+                for (k in kMin..kMax) {
+                    if (sum[k] > pmax) {
+                        pmax = sum[k]
+                        pk = k
+                    }
                 }
-            }
-            val snr = pmax / med
-            val interior = pk > kMin + 1 && pk < kMax - 1 && sum[pk] > sum[pk - 1] && sum[pk] >= sum[pk + 1]
-            if (interior && snr >= 30.0) {
-                val kf = pk + interp(sum[pk - 1], sum[pk], sum[pk + 1])
-                val hz = kf / (NFFT * rt)
-                val cyc = kf * n / NFFT
-                val per = NFFT / kf
-                val conf = min(1.0, ln(snr) / ln(3000.0)).toFloat()
-                val spec = FloatArray(kMax + 1) { if (it >= kMin) sqrt(sum[it] / pmax).toFloat() else 0f }
-                if (cyc >= 3.0) {
-                    fStrong = Result(hz, 1, conf, "ROW-SCAN · ${(conf * 100).toInt()}%", per, lastMean, fps, trace, spec, pk)
-                } else {
-                    fWeak = Result(hz, 1, conf * 0.4f, "ROW-SCAN (rough, ±10%) · ${(conf * 40).toInt()}%", per, lastMean, fps, trace, spec, pk)
+                val snr = pmax / med
+                val interior = pk > kMin + 1 && pk < kMax - 1 && sum[pk] > sum[pk - 1] && sum[pk] >= sum[pk + 1]
+                if (interior && snr >= 12.0) {
+                    val kf = pk + interp(sum[pk - 1], sum[pk], sum[pk + 1])
+                    val hz = kf / (NFFT * rt)
+                    val cyc = kf * n / NFFT
+                    val per = NFFT / kf
+                    val conf = min(1.0, ln(snr) / ln(1000.0)).toFloat()
+                    val spec = FloatArray(kMax + 1) { if (it >= kMin) sqrt(sum[it] / pmax).toFloat() else 0f }
+                    if (cyc >= 3.0) {
+                        fStrong = Result(hz, 1, conf, "ROW-SCAN · " + (conf * 100).toInt() + "%", per, fps, n, trace, spec, pk)
+                    } else if (full) {
+                        fWeak = Result(hz, 1, conf * 0.4f, "ROW-SCAN (rough, ±10%) · " + (conf * 40).toInt() + "%", per, fps, n, trace, spec, pk)
+                    }
                 }
             }
         }
 
-        // ---- Method 2: time-scan (coherent, uses frame timestamps) ----
+        // ---- Method 2: time-scan (needs the LED to fill most of the frame) ----
         var cRes: Result? = null
-        if (fStrong == null && frames.size >= 12 && n >= 64) {
-            val span = (frames[frames.size - 1].t - frames[0].t) * 1e-9
-            if (span >= 0.6) cRes = evalCoherent(rt, fps, trace)
+        if (fStrong == null && full) {
+            var cnt = 0
+            var tFirst = 0L
+            var tLast = 0L
+            for (fr in frames) {
+                if (fr.g.isNotEmpty()) {
+                    if (cnt == 0) tFirst = fr.t
+                    tLast = fr.t
+                    cnt++
+                }
+            }
+            if (cnt >= 12 && (tLast - tFirst) * 1e-9 >= 0.6) cRes = evalCoherent(rt, fps, trace, n)
         }
 
         // ---- Method 3: blink counting ----
         var bRes: Result? = null
-        if (fStrong == null && cRes == null) bRes = evalBlink(fps)
+        if (fStrong == null && cRes == null) bRes = evalBlink(fps, n)
 
         val r = fStrong ?: cRes ?: bRes ?: fWeak
         if (r != null) return r
 
         val msg = when {
-            lastMean < 4f -> "Too dark: put the LED almost touching the camera lens"
-            frames.size < 4 -> "Warming up..."
-            else -> "No pattern: put the LED right on the lens (blurry is fine) or light a white sheet with it"
+            count < 10 -> "Warming up..."
+            lastLevel < 35f -> "No light found. Aim at the LED, or tap it on the screen to lock on."
+            n < MIN_ROWS -> "LED is too small in the image (" + n + " rows). Try FOCUS NEAR to blur it bigger, or move closer."
+            !full -> "No clear stripes. A small LED reads above ~" + String.format(java.util.Locale.US, "%.1f", 3.0 / (n * rt) / 1000.0) +
+                " kHz, or when it blinks slowly (under ~20 Hz). For 20 Hz - 3 kHz bring it closer so it fills the view."
+            else -> "No pattern found. Try EXP (shorter exposure) or bring the LED closer."
         }
-        return Result(0.0, 0, 0f, msg, 0.0, lastMean, fps, trace, null, -1)
+        return Result(0.0, 0, 0f, msg, 0.0, fps, n, trace, null, -1)
     }
 
-    private fun evalCoherent(rt: Double, fps: Double, trace: FloatArray?): Result? {
+    private fun evalCoherent(rt: Double, fps: Double, trace: FloatArray?, roi: Int): Result? {
+        val use = ArrayList<SpecFrame>()
+        for (fr in frames) if (fr.g.isNotEmpty()) use.add(fr)
+        if (use.size < 12) return null
         var sum = 0.0
         var cnt = 0
-        for (fr in frames) {
+        for (fr in use) {
             for (v in fr.g) {
                 sum += v
                 cnt++
@@ -271,7 +323,7 @@ class Analyzer {
         val mu = sum / cnt
         val nGrid = ((C_HI - C_LO) / C_STEP).toInt() + 1
         val dtG = GROUP * rt
-        val tRef = frames[0].t
+        val tRef = use[0].t
         val pw = DoubleArray(nGrid)
         for (gi in 0 until nGrid) {
             val w = 2.0 * PI * (C_LO + gi * C_STEP)
@@ -279,8 +331,8 @@ class Analyzer {
             val stepS = -sin(w * dtG)
             var sr = 0.0
             var si = 0.0
-            for (fr in frames) {
-                val tt = (fr.t - tRef) * 1e-9 + 0.5 * dtG
+            for (fr in use) {
+                val tt = (fr.t - tRef) * 1e-9 + (fr.r0 + 0.5 * GROUP) * rt
                 val ang = -w * tt
                 var qr = cos(ang)
                 var qi = sin(ang)
@@ -313,10 +365,10 @@ class Analyzer {
         val hz = C_LO + (pk + delta) * C_STEP
         val conf = min(1.0, ln(snr) / ln(20000.0)).toFloat()
         val spec = FloatArray(nGrid) { sqrt(pw[it] / pmax).toFloat() }
-        return Result(hz, 2, conf, "TIME-SCAN · ${(conf * 100).toInt()}%", 0.0, lastMean, fps, trace, spec, pk)
+        return Result(hz, 2, conf, "TIME-SCAN · " + (conf * 100).toInt() + "%", 0.0, fps, roi, trace, spec, pk)
     }
 
-    private fun evalBlink(fps: Double): Result? {
+    private fun evalBlink(fps: Double, roi: Int): Result? {
         if (count < 10) return null
         val tEnd = tBuf[(head - 1 + CAP) % CAP]
         val ord = IntArray(count)
@@ -330,33 +382,22 @@ class Analyzer {
         }
         if (m < 10) return null
 
-        val tmp = FloatArray(m)
-        var bestCell = -1
-        var bestAmp = 0f
-        var bestLo = 0f
-        for (c in 0 until GX * GY) {
-            val cb = cellBuf[c]
-            for (j in 0 until m) tmp[j] = cb[ord[j]]
-            java.util.Arrays.sort(tmp, 0, m)
-            val lo = tmp[(m * 0.05).toInt()]
-            val hi = tmp[((m - 1) * 0.95).toInt()]
-            if (hi - lo > bestAmp) {
-                bestAmp = hi - lo
-                bestCell = c
-                bestLo = lo
-            }
-        }
-        if (bestCell < 0 || bestAmp < 10f) return null
-
         val v = FloatArray(m)
         val ts = DoubleArray(m)
         for (j in 0 until m) {
-            v[j] = cellBuf[bestCell][ord[j]]
+            v[j] = vBuf[ord[j]]
             ts[j] = tBuf[ord[j]]
         }
-        val mid = bestLo + 0.5f * bestAmp
-        val thHi = bestLo + 0.65f * bestAmp
-        val thLo = bestLo + 0.35f * bestAmp
+        val sorted = v.copyOf()
+        java.util.Arrays.sort(sorted)
+        val lo = sorted[(m * 0.05).toInt()]
+        val hi = sorted[((m - 1) * 0.95).toInt()]
+        val amp = hi - lo
+        if (amp < 40f) return null
+
+        val mid = lo + 0.5f * amp
+        val thHi = lo + 0.65f * amp
+        val thLo = lo + 0.35f * amp
         val cross = ArrayList<Double>()
         var high = v[0] >= thHi
         for (i in 1 until m) {
@@ -385,6 +426,6 @@ class Analyzer {
         if (cv > 0.25) return null
         if (fps > 0 && hz > 0.35 * fps) return null
         val conf = (min(0.9, 0.3 + 0.15 * nP) * (1.0 - min(1.0, cv * 2.0))).toFloat()
-        return Result(hz, 3, conf, "BLINK COUNT · ${(conf * 100).toInt()}% (only valid if the LED visibly blinks)", 0.0, lastMean, fps, v, null, -1)
+        return Result(hz, 3, conf, "BLINK COUNT · " + (conf * 100).toInt() + "% (valid only if the LED visibly blinks)", 0.0, fps, roi, v, null, -1)
     }
 }
