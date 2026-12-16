@@ -346,21 +346,21 @@ class MainActivity : Activity() {
     private fun calKey(): String = "cal_" + curId + "_" + curW + "x" + curH
 
     private fun doCalibrate() {
-        val pr = lastPeriodRows
-        if (pr <= 0.0) {
-            Toast.makeText(
-                this,
-                "Need a clear ROW-SCAN reading first. Point at a steady square wave of known frequency (say 2000 Hz).",
-                Toast.LENGTH_LONG
-            ).show()
+        if (!measureMode) {
+            Toast.makeText(this, "Press MEASURE first, aim at a light of known frequency, then press CAL.", Toast.LENGTH_LONG).show()
             return
         }
+        val pr = lastPeriodRows
         val et = EditText(this)
         et.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
         et.hint = "true frequency in Hz (0 = clear calibration)"
         AlertDialog.Builder(this)
             .setTitle("Calibrate row time")
-            .setMessage("Type the real frequency of the LED you are measuring right now.")
+            .setMessage(
+                "Aim at a light of KNOWN frequency so it fills the view " +
+                    "(a mains LED bulb flickers at 100 Hz, or use your own LED), " +
+                    "then type that frequency."
+            )
             .setView(et)
             .setPositiveButton("OK") { _, _ ->
                 val f = et.text.toString().toDoubleOrNull()
@@ -368,12 +368,32 @@ class MainActivity : Activity() {
                     if (f <= 0.0) {
                         prefs.edit().remove(calKey()).apply()
                         calRtNs = 0f
+                        analyzer.reset()
+                        Toast.makeText(this, "Calibration cleared", Toast.LENGTH_SHORT).show()
                     } else {
-                        val rt = (1e9 / (f * pr)).toFloat()
-                        prefs.edit().putFloat(calKey(), rt).apply()
-                        calRtNs = rt
+                        var rtNew = -1.0
+                        if (pr > 0.0) {
+                            rtNew = 1e9 / (f * pr)
+                        } else {
+                            rtNew = analyzer.fitRowTime(f)
+                        }
+                        if (rtNew > 0.0) {
+                            prefs.edit().putFloat(calKey(), rtNew.toFloat()).apply()
+                            calRtNs = rtNew.toFloat()
+                            analyzer.reset()
+                            Toast.makeText(
+                                this,
+                                "Row time set to " + String.format(Locale.US, "%.1f", rtNew / 1000.0) + " us",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                this,
+                                "Could not fit. Make the light fill the view, hold steady for 2 s, and try again.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
-                    analyzer.reset()
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -730,7 +750,8 @@ class MainActivity : Activity() {
                 val res = analyzer.evaluate()
                 lastPeriodRows = if (res.mode == 1) res.periodRows else 0.0
                 val diag = buildDiag(res, rtNs, src, h)
-                runOnUiThread { showResult(res, diag) }
+                val calibrated = src == "calibrated"
+                runOnUiThread { showResult(res, diag, calibrated) }
             }
         } catch (e: Exception) {
             // camera was probably closing; ignore
@@ -753,18 +774,23 @@ class MainActivity : Activity() {
             fmtHz(rowMin) + "-" + fmtHz(maxHz)
     }
 
-    private fun showResult(r: Result, diag: String) {
+    private fun showResult(r: Result, diag: String, calibrated: Boolean) {
         if (hold || !measureMode) return
         if (r.hz > 0.0) {
-            freqTv.text = fmtHz(r.hz)
-            freqTv.setTextColor(Color.rgb(57, 255, 136))
-            preview.overlay.label = fmtHz(r.hz)
+            val unsure = !calibrated && r.mode != 3
+            freqTv.text = (if (unsure) "~ " else "") + fmtHz(r.hz)
+            freqTv.setTextColor(if (unsure) Color.rgb(255, 196, 0) else Color.rgb(57, 255, 136))
+            preview.overlay.label = (if (unsure) "~ " else "") + fmtHz(r.hz)
         } else {
             freqTv.text = "— — —"
             freqTv.setTextColor(Color.rgb(90, 100, 110))
             preview.overlay.label = ""
         }
-        statusTv.text = r.msg
+        statusTv.text = if (r.hz > 0.0 && !calibrated && r.mode != 3) {
+            r.msg + "\nNot calibrated yet: use CAL with a light of known frequency (mains LED bulb = 100 Hz)."
+        } else {
+            r.msg
+        }
         plot.setData(r.trace, r.spectrum, r.peakIndex, r.mode)
         diagTv.text = diag
     }

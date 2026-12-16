@@ -230,7 +230,6 @@ class Analyzer {
         val trace: FloatArray? = if (n >= MIN_ROWS && lastTrace.size == n) lastTrace.copyOf() else null
 
         var fStrong: Result? = null
-        var fWeak: Result? = null
 
         // ---- Method 1: row-scan (FFT across the sensor rows inside the box) ----
         if (frames.size >= 4 && n >= MIN_ROWS) {
@@ -266,8 +265,6 @@ class Analyzer {
                     val spec = FloatArray(kMax + 1) { if (it >= kMin) sqrt(sum[it] / pmax).toFloat() else 0f }
                     if (cyc >= 3.0) {
                         fStrong = Result(hz, 1, conf, "ROW-SCAN · " + (conf * 100).toInt() + "%", per, fps, n, trace, spec, pk)
-                    } else if (full) {
-                        fWeak = Result(hz, 1, conf * 0.4f, "ROW-SCAN (rough, ±10%) · " + (conf * 40).toInt() + "%", per, fps, n, trace, spec, pk)
                     }
                 }
             }
@@ -293,7 +290,7 @@ class Analyzer {
         var bRes: Result? = null
         if (fStrong == null && cRes == null) bRes = evalBlink(fps, n)
 
-        val r = fStrong ?: cRes ?: bRes ?: fWeak
+        val r = fStrong ?: cRes ?: bRes
         if (r != null) return r
 
         val msg = when {
@@ -311,16 +308,8 @@ class Analyzer {
         val use = ArrayList<SpecFrame>()
         for (fr in frames) if (fr.g.isNotEmpty()) use.add(fr)
         if (use.size < 12) return null
-        var sum = 0.0
-        var cnt = 0
-        for (fr in use) {
-            for (v in fr.g) {
-                sum += v
-                cnt++
-            }
-        }
-        if (cnt == 0) return null
-        val mu = sum / cnt
+        val mj = rowMeans(use) ?: return null
+        val minG = mj.size
         val nGrid = ((C_HI - C_LO) / C_STEP).toInt() + 1
         val dtG = GROUP * rt
         val tRef = use[0].t
@@ -337,8 +326,8 @@ class Analyzer {
                 var qr = cos(ang)
                 var qi = sin(ang)
                 val g = fr.g
-                for (j in g.indices) {
-                    val y = g[j] - mu
+                for (j in 0 until minG) {
+                    val y = g[j] - mj[j]
                     sr += y * qr
                     si += y * qi
                     val nr = qr * stepC - qi * stepS
@@ -366,6 +355,91 @@ class Analyzer {
         val conf = min(1.0, ln(snr) / ln(20000.0)).toFloat()
         val spec = FloatArray(nGrid) { sqrt(pw[it] / pmax).toFloat() }
         return Result(hz, 2, conf, "TIME-SCAN · " + (conf * 100).toInt() + "%", 0.0, fps, roi, trace, spec, pk)
+    }
+
+    // average of every row group over all frames = the static scene (bulb shape, curtain, vignetting)
+    private fun rowMeans(use: List<SpecFrame>): DoubleArray? {
+        var minG = Int.MAX_VALUE
+        for (fr in use) if (fr.g.size < minG) minG = fr.g.size
+        if (minG == Int.MAX_VALUE || minG < 8) return null
+        val mj = DoubleArray(minG)
+        for (fr in use) {
+            for (j in 0 until minG) mj[j] += fr.g[j].toDouble()
+        }
+        for (j in 0 until minG) mj[j] /= use.size
+        return mj
+    }
+
+    // energy of one light frequency inside each frame, summed over frames (does not need frame timestamps)
+    private fun energyAt(use: List<SpecFrame>, mj: DoubleArray, rt: Double, f: Double): Double {
+        val w = 2.0 * PI * f
+        val dtG = GROUP * rt
+        val stepC = cos(w * dtG)
+        val stepS = -sin(w * dtG)
+        var total = 0.0
+        for (fr in use) {
+            val ang = -w * (fr.r0 + 0.5 * GROUP) * rt
+            var qr = cos(ang)
+            var qi = sin(ang)
+            var sr = 0.0
+            var si = 0.0
+            val g = fr.g
+            for (j in 0 until mj.size) {
+                val y = g[j] - mj[j]
+                sr += y * qr
+                si += y * qi
+                val nr = qr * stepC - qi * stepS
+                qi = qr * stepS + qi * stepC
+                qr = nr
+            }
+            total += sr * sr + si * si
+        }
+        return total
+    }
+
+    /**
+     * Finds the true time per sensor row (in ns) from a light of known frequency.
+     * Needs the light to fill most of the view. Returns -1 if no clear fit.
+     */
+    @Synchronized
+    fun fitRowTime(trueHz: Double): Double {
+        val use = ArrayList<SpecFrame>()
+        for (fr in frames) if (fr.g.isNotEmpty()) use.add(fr)
+        if (use.size < 10) return -1.0
+        val mj = rowMeans(use) ?: return -1.0
+        val base = rowTimeNs * 1e-9
+        var best = -1.0
+        var bestE = 0.0
+        var sumE = 0.0
+        var cntE = 0
+        var s = 0.4
+        while (s <= 1.6001) {
+            val e = energyAt(use, mj, base * s, trueHz)
+            sumE += e
+            cntE++
+            if (e > bestE) {
+                bestE = e
+                best = base * s
+            }
+            s += 0.004
+        }
+        if (best <= 0.0 || cntE == 0) return -1.0
+        val meanE = sumE / cntE
+        if (bestE < 2.2 * meanE) return -1.0
+        // refine around the best value
+        var best2 = best
+        var bestE2 = bestE
+        var k = -20
+        while (k <= 20) {
+            val rt = best * (1.0 + k * 0.0002)
+            val e = energyAt(use, mj, rt, trueHz)
+            if (e > bestE2) {
+                bestE2 = e
+                best2 = rt
+            }
+            k++
+        }
+        return best2 * 1e9
     }
 
     private fun evalBlink(fps: Double, roi: Int): Result? {
