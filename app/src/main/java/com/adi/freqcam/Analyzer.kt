@@ -366,7 +366,8 @@ class Analyzer {
         for (fr in use) {
             for (j in 0 until minG) mj[j] += fr.g[j].toDouble()
         }
-        for (j in 0 until minG) mj[j] /= use.size
+        val cntF = use.size.toDouble()
+        for (j in 0 until minG) mj[j] = mj[j] / cntF
         return mj
     }
 
