@@ -14,3 +14,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "FreqCam"
 include(":app")
+include(":slowfreq")
